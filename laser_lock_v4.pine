@@ -1,0 +1,257 @@
+//@version=5
+indicator("Laser Lock v4 — Wick Pressure Signal", overlay=true, max_labels_count=500, max_lines_count=200)
+
+// ═══════════════════════════════════════════════════════
+// INPUTS
+// ═══════════════════════════════════════════════════════
+grp1 = "Core Settings"
+ema_len     = input.int(20,  "EMA Length",                 group=grp1)
+pivot_left  = input.int(5,   "Pivot Lookback (Left Bars)", group=grp1)
+pivot_right = input.int(2,   "Pivot Confirm (Right Bars)", group=grp1)
+
+grp2 = "Wick Pressure"
+wick_needed  = input.int(3,   "Consecutive Wicks to Lock",  group=grp2, minval=2, maxval=10)
+lookback     = input.int(30,  "Lookback Window (candles)",  group=grp2, minval=10, maxval=100)
+wick_min_pct = input.float(15,"Min Wick % of candle range", group=grp2, minval=5, maxval=80, step=5)
+
+grp3 = "Display"
+show_ema    = input.bool(true, "Show EMA",            group=grp3)
+show_bg     = input.bool(true, "Show Background",     group=grp3)
+show_dots   = input.bool(true, "Show Pressure Dots",  group=grp3)
+show_streak = input.bool(true, "Show Streak Counter", group=grp3)
+
+// ═══════════════════════════════════════════════════════
+// EMA
+// ═══════════════════════════════════════════════════════
+ema = ta.ema(close, ema_len)
+plot(show_ema ? ema : na, "EMA", color=color.new(color.yellow, 0), linewidth=2)
+
+// ═══════════════════════════════════════════════════════
+// PIVOT STRUCTURE
+// ═══════════════════════════════════════════════════════
+ph = ta.pivothigh(high, pivot_left, pivot_right)
+pl = ta.pivotlow (low,  pivot_left, pivot_right)
+
+var float last_ph = na
+var float last_pl = na
+if not na(ph)
+    last_ph := ph
+if not na(pl)
+    last_pl := pl
+
+// Bull structure: price closed above last swing low (uptrend holding)
+// Bear structure: price closed below last swing high (downtrend holding)
+bull_struct = not na(last_pl) and close > last_pl
+bear_struct = not na(last_ph) and close < last_ph
+
+// ═══════════════════════════════════════════════════════
+// WICK PRESSURE — per bar check
+// Upper wick pressure: wick stabs above EMA, body stays below
+// Lower wick pressure: wick stabs below EMA, body stays above
+// ═══════════════════════════════════════════════════════
+candle_range  = math.max(high - low, syminfo.mintick)
+upper_wick    = high - math.max(open, close)
+lower_wick    = math.min(open, close) - low
+min_wick_size = candle_range * (wick_min_pct / 100)
+
+// Key fix: body must be on correct side of EMA for pressure to be real
+body_high = math.max(open, close)
+body_low  = math.min(open, close)
+
+upper_pressure = upper_wick >= min_wick_size and high > ema and body_high < ema  // wick above, body below EMA
+lower_pressure = lower_wick >= min_wick_size and low  < ema and body_low  > ema  // wick below, body above EMA
+
+// ═══════════════════════════════════════════════════════
+// CONSECUTIVE STREAK — resets when opposite pressure fires
+// ═══════════════════════════════════════════════════════
+var int u_streak = 0
+var int l_streak = 0
+
+// Reset opposite streak when one fires
+if upper_pressure
+    u_streak := u_streak + 1
+    l_streak := 0
+else if lower_pressure
+    l_streak := l_streak + 1
+    u_streak := 0
+else
+    // Partial decay: only reset if candle is strongly opposite
+    if close > ema
+        u_streak := 0
+    if close < ema
+        l_streak := 0
+
+// ═══════════════════════════════════════════════════════
+// 5m HTF BIAS — simple price vs EMA
+// ═══════════════════════════════════════════════════════
+[ema_5m, close_5m] = request.security(syminfo.tickerid, "5",
+     [ta.ema(close, ema_len), close],
+     lookahead=barmerge.lookahead_off)
+
+htf_bull = close_5m > ema_5m
+htf_bear = close_5m < ema_5m
+
+// ═══════════════════════════════════════════════════════
+// WICK COUNT OVER LOOKBACK (pressure %)
+// ═══════════════════════════════════════════════════════
+upper_total = 0
+lower_total = 0
+
+for i = 0 to lookback - 1
+    h_ = high[i]
+    l_ = low[i]
+    o_ = open[i]
+    c_ = close[i]
+    e_ = ema[i]
+    rng_ = math.max(h_ - l_, syminfo.mintick)
+    uw_  = h_ - math.max(o_, c_)
+    lw_  = math.min(o_, c_) - l_
+    mw_  = rng_ * (wick_min_pct / 100)
+    bh_  = math.max(o_, c_)
+    bl_  = math.min(o_, c_)
+    if uw_ >= mw_ and h_ > e_ and bh_ < e_
+        upper_total += 1
+    if lw_ >= mw_ and l_ < e_ and bl_ > e_
+        lower_total += 1
+
+total_w  = upper_total + lower_total
+bear_pct = total_w > 0 ? math.round(upper_total / total_w * 100) : 50
+bull_pct = total_w > 0 ? math.round(lower_total / total_w * 100) : 50
+
+// ═══════════════════════════════════════════════════════
+// LASER LOCK — all conditions must align
+// SELL: 5m bearish + consecutive upper wicks + bear structure
+// BUY : 5m bullish + consecutive lower wicks + bull structure
+// ═══════════════════════════════════════════════════════
+sell_trigger = u_streak >= wick_needed and htf_bear and bear_struct
+buy_trigger  = l_streak >= wick_needed and htf_bull and bull_struct
+
+var int laser = 0
+
+// Laser locks and HOLDS — only flips on opposite trigger
+if buy_trigger
+    laser := 1
+if sell_trigger
+    laser := -1
+
+laser_bull = laser ==  1
+laser_bear = laser == -1
+
+// Detect flip moments for BUY/SELL label
+flip_bull = laser == 1  and laser[1] != 1
+flip_bear = laser == -1 and laser[1] != -1
+
+// ═══════════════════════════════════════════════════════
+// BACKGROUND
+// ═══════════════════════════════════════════════════════
+bg_col = laser_bull ? color.new(color.green, 85) :
+         laser_bear ? color.new(color.red,   85) : na
+bgcolor(show_bg ? bg_col : na, title="Laser BG")
+
+// ═══════════════════════════════════════════════════════
+// BUY / SELL SIGNAL LABELS at flip point
+// ═══════════════════════════════════════════════════════
+plotshape(flip_bull, "BUY Signal",
+     shape.labelup, location.belowbar,
+     color=color.new(color.lime, 0),
+     text="BUY", textcolor=color.black, size=size.normal)
+
+plotshape(flip_bear, "SELL Signal",
+     shape.labeldown, location.abovebar,
+     color=color.new(color.red, 0),
+     text="SELL", textcolor=color.white, size=size.normal)
+
+// ═══════════════════════════════════════════════════════
+// PRESSURE DOTS — only show while streak is actively building
+// Red dot above = upper wick pressure candle
+// Green dot below = lower wick pressure candle
+// ═══════════════════════════════════════════════════════
+plotshape(show_dots and upper_pressure, "Bear Pressure Dot",
+     shape.circle, location.abovebar,
+     color=color.new(color.red, 10), size=size.tiny)
+
+plotshape(show_dots and lower_pressure, "Bull Pressure Dot",
+     shape.circle, location.belowbar,
+     color=color.new(color.lime, 10), size=size.tiny)
+
+// ═══════════════════════════════════════════════════════
+// STREAK COUNTER LABEL — shows X/N while building
+// ═══════════════════════════════════════════════════════
+var label slbl = na
+label.delete(slbl)
+
+if show_streak
+    if u_streak > 0 and u_streak < wick_needed
+        slbl := label.new(bar_index, high,
+             str.tostring(u_streak) + "/" + str.tostring(wick_needed),
+             style=label.style_label_down,
+             color=color.new(color.red, 40),
+             textcolor=color.white, size=size.small)
+    else if l_streak > 0 and l_streak < wick_needed
+        slbl := label.new(bar_index, low,
+             str.tostring(l_streak) + "/" + str.tostring(wick_needed),
+             style=label.style_label_up,
+             color=color.new(color.green, 40),
+             textcolor=color.white, size=size.small)
+
+// ═══════════════════════════════════════════════════════
+// INFO TABLE
+// ═══════════════════════════════════════════════════════
+var table t = table.new(position.top_right, 2, 8,
+     border_color=color.new(color.gray, 50),
+     border_width=1,
+     bgcolor=color.new(color.black, 55))
+
+// Row 0 — Header
+table.cell(t, 0, 0, "LASER LOCK v4",
+     text_color=color.white, text_size=size.small,
+     bgcolor=color.new(color.navy, 20))
+table.cell(t, 1, 0,
+     laser_bull ? "▲ BULLISH" : laser_bear ? "▼ BEARISH" : "WAITING",
+     text_color=laser_bull ? color.lime : laser_bear ? color.red : color.gray,
+     text_size=size.small, bgcolor=color.new(color.navy, 20))
+
+// Row 1 — SELL pressure bar
+bear_bar = ""
+for i = 1 to 10
+    bear_bar += i <= math.round(bear_pct / 10) ? "█" : "░"
+table.cell(t, 0, 1, "SELL PRESS", text_color=color.red,  text_size=size.small)
+table.cell(t, 1, 1, bear_bar + " " + str.tostring(bear_pct) + "%",
+     text_color=color.red, text_size=size.small)
+
+// Row 2 — BUY pressure bar
+bull_bar = ""
+for i = 1 to 10
+    bull_bar += i <= math.round(bull_pct / 10) ? "█" : "░"
+table.cell(t, 0, 2, "BUY  PRESS", text_color=color.lime, text_size=size.small)
+table.cell(t, 1, 2, bull_bar + " " + str.tostring(bull_pct) + "%",
+     text_color=color.lime, text_size=size.small)
+
+// Row 3 — Divider
+table.cell(t, 0, 3, "──────────", text_color=color.gray, text_size=size.small)
+table.cell(t, 1, 3, "──────────", text_color=color.gray, text_size=size.small)
+
+// Row 4 — Streak
+table.cell(t, 0, 4, "Streak (need " + str.tostring(wick_needed) + ")", text_color=color.gray, text_size=size.small)
+table.cell(t, 1, 4,
+     "↓ " + str.tostring(u_streak) + "   ↑ " + str.tostring(l_streak),
+     text_color=u_streak > l_streak ? color.red : color.lime, text_size=size.small)
+
+// Row 5 — Wick counts
+table.cell(t, 0, 5, "Wicks/" + str.tostring(lookback) + " bars", text_color=color.gray, text_size=size.small)
+table.cell(t, 1, 5,
+     "↓ " + str.tostring(upper_total) + "   ↑ " + str.tostring(lower_total),
+     text_color=color.silver, text_size=size.small)
+
+// Row 6 — 5m HTF
+table.cell(t, 0, 6, "5m Bias", text_color=color.gray, text_size=size.small)
+table.cell(t, 1, 6,
+     htf_bull ? "▲ BULLISH" : htf_bear ? "▼ BEARISH" : "FLAT",
+     text_color=htf_bull ? color.lime : color.red, text_size=size.small)
+
+// Row 7 — Structure
+table.cell(t, 0, 7, "Structure", text_color=color.gray, text_size=size.small)
+table.cell(t, 1, 7,
+     bull_struct ? "▲ BULL" : bear_struct ? "▼ BEAR" : "NEUTRAL",
+     text_color=bull_struct ? color.lime : bear_struct ? color.red : color.gray,
+     text_size=size.small)
